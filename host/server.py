@@ -25,6 +25,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from talyx_sdk import wire
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
+from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
+from websockets.exceptions import InvalidState
 
 from kernel.router import QUEUE_SECONDS as READY_SECONDS
 from kernel.router import Endpoint
@@ -72,6 +74,8 @@ def _is_static_asset_path(path: str) -> bool:
         return True
     return "." in Path(path).name
 
+# A Host asked to stop must still finish: one connection that will not close cannot keep the process alive forever.
+GRACEFUL_SHUTDOWN_SECONDS = 15.0
 log = logging.getLogger("talyx.server")
 # The window's frames: an envelope line, then the body (JSON), in one binary WebSocket message.
 WINDOW_FRAME_LIMIT = 32 * 1024 * 1024
@@ -455,7 +459,45 @@ class HostServer(uvicorn.Server):
 
     async def shutdown(self, sockets=None) -> None:
         self.requests.stop()
+        close_started_websockets(self.server_state.connections)
         await super().shutdown(sockets)
+
+
+def _websocket_is_open(connection) -> bool:
+    """Whether this WebSocket connection is still open on the peer's side (websockets' own state)."""
+    state = getattr(getattr(connection, "conn", None), "state", None)
+    return getattr(state, "name", "") == "OPEN"
+
+
+def close_started_websockets(connections) -> int:
+    """Finish WebSocket connections whose peer already started closing, before uvicorn asks them to close.
+
+    uvicorn's ``Server.shutdown`` calls ``connection.shutdown()`` for every open connection; for a WebSocket that
+    sends a 1012 close frame through ``websockets``, which raises ``InvalidState("connection is closing")`` when the
+    client had already begun closing (uvicorn only guards with its own ``close_sent`` flag, not the peer's state).
+    That exception aborts the rest of uvicorn's shutdown - tasks are neither waited for nor cancelled and the
+    lifespan never shuts down - and the Host process then stays alive (seen 2026-12-11 19:02: the desktop closed its
+    bridge just before asking the Host to stop, the Host logged "connection is closing" from
+    ``websockets_sansio_impl.py:187`` and never exited).
+
+    Only a connection whose peer is already closing is touched here. A healthy (OPEN) one is left to uvicorn: its
+    shutdown sends the close frame and relies on ``connection_lost`` arriving on a later loop tick to remove the
+    connection, so calling it here as well would have uvicorn send a second close frame in the same tick - the very
+    ``InvalidState`` this function exists to avoid. Returns how many had to be finished this way.
+    """
+    finished = 0
+    for connection in list(connections):
+        if not isinstance(connection, WebSocketsSansIOProtocol) or _websocket_is_open(connection):
+            continue
+        try:
+            connection.shutdown()
+        except InvalidState:
+            log.warning("A WebSocket was already closing while the Host shut down; closing it directly")
+            connection.close_sent = True
+            with contextlib.suppress(Exception):
+                connection.transport.close()
+            finished += 1
+    return finished
 
 
 def run(host: Host, port: int, *, stop_on_stdin_close: bool = False) -> None:
@@ -473,9 +515,12 @@ def run(host: Host, port: int, *, stop_on_stdin_close: bool = False) -> None:
 
 def server_options(port: int) -> dict:
     """Loopback only. No per-message compression: deflating a page of bars costs more than sending it.
-    Keep periodic pings for real dead-socket detection, without a short pong timeout that drops sleeping tabs."""
+    Keep periodic pings for real dead-socket detection, without a short pong timeout that drops sleeping tabs.
+    Graceful shutdown is bounded: a connection that will not finish must not keep the Host alive after the desktop
+    asked it to stop (uvicorn logs the cancelled tasks when this is reached)."""
     return {"host": "127.0.0.1", "port": port, "log_level": "warning", "ws": "websockets-sansio",
-            "ws_per_message_deflate": False, "ws_ping_interval": 60.0, "ws_ping_timeout": None}
+            "ws_per_message_deflate": False, "ws_ping_interval": 60.0, "ws_ping_timeout": None,
+            "timeout_graceful_shutdown": GRACEFUL_SHUTDOWN_SECONDS}
 
 
 __all__ = ["create_app", "run", "wire", "Path"]

@@ -802,6 +802,64 @@ sys.exit(9)
 """
 
 
+def test_a_pending_update_starts_only_after_the_cleanup(monkeypatch, tmp_path):
+    """The update runs after the Host, its job and the windows are gone, not before."""
+    order: list[str] = []
+    backend = FakeBackend(order)
+    desktop, _ = build_run(monkeypatch, tmp_path, backend=backend, order=order)
+    desktop.stdout_thread = SimpleNamespace(join=lambda _t: None, is_alive=lambda: False)
+    desktop.job = FakeJob(backend, order)
+    desktop.quitting = True
+    desktop.pending_update = (tmp_path / "update.exe", "0.3.5")
+    monkeypatch.setattr(desktop_app.install, "start", lambda *_a: order.append("install.start"))
+    monkeypatch.setattr(desktop_app, "update_folder", lambda _root: tmp_path)
+
+    code = desktop.run()
+
+    assert code == 0 and desktop.cleanup.ok
+    assert order.index("install.start") > order.index("job.close")
+    assert desktop.pending_update == (tmp_path / "update.exe", "0.3.5")   # a skipped update keeps its state
+
+
+def test_a_pending_update_does_not_start_while_the_host_is_still_running(monkeypatch, tmp_path, caplog):
+    order: list[str] = []
+    backend = FakeBackend(order, stop_on_wait=False)     # nothing ever sets an exit code: the Host keeps running
+    desktop, _ = build_run(monkeypatch, tmp_path, backend=backend, order=order)
+    desktop.stdout_thread = SimpleNamespace(join=lambda _t: None, is_alive=lambda: False)
+    desktop.quitting = True
+    desktop.pending_update = (tmp_path / "update.exe", "0.3.5")
+    monkeypatch.setattr(desktop_app.install, "start", lambda *_a: order.append("install.start"))
+    monkeypatch.setattr(desktop_app, "update_folder", lambda _root: tmp_path)
+
+    with caplog.at_level(logging.WARNING):
+        code = desktop.run()
+
+    assert code == 1 and not desktop.cleanup.ok
+    assert "install.start" not in order
+    assert "Skipping pending update" in caplog.text
+
+
+def test_a_pending_update_keeps_the_failure_state_and_says_so(monkeypatch, tmp_path, caplog):
+    """A quit that left work unfinished still starts a ready update, but never hides the failure."""
+    order: list[str] = []
+    backend = FakeBackend(order)
+    desktop, _ = build_run(monkeypatch, tmp_path, backend=backend, order=order)
+    desktop.stdout_thread = SimpleNamespace(join=lambda _t: None, is_alive=lambda: False)
+    desktop.quitting = True
+    desktop.exit_code = 1                    # e.g. a cleanup step failed earlier
+    desktop.pending_update = (tmp_path / "update.exe", "0.3.5")
+    monkeypatch.setattr(desktop_app.install, "start", lambda *_a: order.append("install.start"))
+    monkeypatch.setattr(desktop_app, "update_folder", lambda _root: tmp_path)
+
+    with caplog.at_level(logging.WARNING):
+        code = desktop.run()
+
+    assert code == 1
+    assert "install.start" in order
+    assert "Proceeding with pending update" in caplog.text
+    assert "non-zero desktop exit code 1" in caplog.text
+
+
 def test_the_inner_result_reaches_every_outer_finally_before_the_process_ends(tmp_path):
     """run() must return through the entry's finally and the launcher's finally before the boundary decides."""
     script = tmp_path / "cross_layer.py"

@@ -905,9 +905,13 @@ class Desktop:
             # What the Host actually ended with, not merely that wait() returned.
             code = self.backend.returncode if getattr(self.backend, "returncode", None) is not None \
                 else self.backend.poll()
-            self.cleanup.record("host", "done" if code == 0 else f"exited (code {code})")
-            if code:
-                log.warning("The Host ended with code %s while the desktop was quitting", code)
+            if code is None:
+                log.warning("The Host process did not report an exit code during desktop quit")
+                self.cleanup.record("host", "still running")
+            else:
+                self.cleanup.record("host", "done" if code == 0 else f"exited (code {code})")
+                if code:
+                    log.warning("The Host ended with code %s while the desktop was quitting", code)
         if self.stdout_thread is not None:
             self.stdout_thread.join(STDOUT_THREAD_SECONDS)
             self.cleanup.record("stdout_thread", "done" if not self.stdout_thread.is_alive() else "unfinished")
