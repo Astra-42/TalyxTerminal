@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -97,7 +98,7 @@ def test_desktop_confirmed_exit_and_finally_wait_before_job_close(monkeypatch, t
     monkeypatch.setattr(desktop_app.webview, "start", lambda *_a, **_kw: None)
 
     desktop2 = desktop_app.Desktop("http://127.0.0.1:8751/", backend_port=8751, data_root=tmp_path)
-    desktop2.stdout_thread = SimpleNamespace(join=lambda _t: events.append("stdout.join"))
+    desktop2.stdout_thread = SimpleNamespace(join=lambda _t: events.append("stdout.join"), is_alive=lambda: False)
 
     def fake_start_backend():
         desktop2.backend = backend2
@@ -116,29 +117,36 @@ def test_desktop_confirmed_exit_and_finally_wait_before_job_close(monkeypatch, t
 
 
 def test_desktop_request_exit_handles_no_open_windows(tmp_path):
-    """Desktop.request_exit must not raise AttributeError when open_interface() returns None."""
+    """A quit with no window to ask still quits: the request must not be dropped when nothing can answer it."""
     desktop = desktop_app.Desktop("http://127.0.0.1:8760/", backend_port=8760, data_root=tmp_path)
     desktop.start_in_tray = True
     desktop.windows = []
     desktop.last_active = None
     desktop.exit_preview = lambda: {"workspaces": []}
+    exited = threading.Event()
+    desktop.confirmed_exit = lambda: exited.set()
 
     desktop.request_exit()
-    assert desktop.pending_exit is not None
-    assert desktop.pending_activate is True
-    assert desktop.previewing is False
+    assert desktop.quitting is True
+    assert desktop.pending_exit is None
+    assert desktop.exit_thread is not None
+    desktop.exit_thread.join(timeout=5)
+    assert exited.is_set()
 
 
 def test_launcher_distinguishes_startup_failure_from_normal_and_quit_exits(monkeypatch, tmp_path):
     from installer import launch
 
     boxes: list[tuple[str, str]] = []
+    finished: list[int] = []
     monkeypatch.setattr(
         launch.ctypes.windll.user32,
         "MessageBoxW",
         lambda _hwnd, text, caption, _flags: boxes.append((caption, text)),
     )
     monkeypatch.setattr(launch.sys, "executable", r"C:\TALYX\.venv\Scripts\pythonw.exe")
+    # The boundary is where the process would end; here it only records the code so the test process survives.
+    monkeypatch.setattr(launch, "finish", finished.append)
 
     boxes.clear()
     monkeypatch.setattr(
@@ -146,38 +154,37 @@ def test_launcher_distinguishes_startup_failure_from_normal_and_quit_exits(monke
         "main",
         lambda _data, *, on_ready=None: (on_ready(SimpleNamespace(quitting=True)), (_ for _ in ()).throw(SystemExit(0))),
     )
-    with pytest.raises(SystemExit) as exc0:
-        launch.run_launcher(["--data-root", str(tmp_path / "d0")])
-    assert exc0.value.code == 0
+    launch.run_launcher(["--data-root", str(tmp_path / "d0")])
+    assert finished == [0]
     assert boxes == []
 
+    finished.clear()
     boxes.clear()
     monkeypatch.setattr(launch, "main", lambda _data, *, on_ready=None: (_ for _ in ()).throw(SystemExit(1)))
-    with pytest.raises(SystemExit) as exc1:
-        launch.run_launcher(["--data-root", str(tmp_path / "d1")])
-    assert exc1.value.code == 1
+    launch.run_launcher(["--data-root", str(tmp_path / "d1")])
+    assert finished == [1]
     assert len(boxes) == 1 and "TALYX could not start" in boxes[0][1]
 
+    finished.clear()
     boxes.clear()
     monkeypatch.setattr(
         launch,
         "main",
         lambda _data, *, on_ready=None: (on_ready(SimpleNamespace(quitting=True)), (_ for _ in ()).throw(SystemExit(1))),
     )
-    with pytest.raises(SystemExit) as exc2:
-        launch.run_launcher(["--data-root", str(tmp_path / "d2")])
-    assert exc2.value.code == 1
+    launch.run_launcher(["--data-root", str(tmp_path / "d2")])
+    assert finished == [1]
     assert boxes == []
 
+    finished.clear()
     boxes.clear()
     monkeypatch.setattr(
         launch,
         "main",
         lambda _data, *, on_ready=None: (on_ready(SimpleNamespace(quitting=False)), (_ for _ in ()).throw(RuntimeError("boom"))),
     )
-    with pytest.raises(SystemExit) as exc3:
-        launch.run_launcher(["--data-root", str(tmp_path / "d3")])
-    assert exc3.value.code == 1
+    launch.run_launcher(["--data-root", str(tmp_path / "d3")])
+    assert finished == [1]
     assert len(boxes) == 1 and "TALYX exited unexpectedly" in boxes[0][1]
 
 
@@ -239,7 +246,10 @@ def test_desktop_suspended_job_exit_code_guard_and_host_close_update_tasks(monke
     monkeypatch.setattr(desktop2, "open_window", lambda _ws=None: None)
     desktop2.quitting = True
     desktop2.exit_code = 1
-    desktop2.backend = SimpleNamespace(stdin=None, poll=lambda: None, wait=lambda timeout=None: None)
+    desktop2.backend = SimpleNamespace(
+        stdin=None, poll=lambda: None,
+        wait=lambda timeout=None: (_ for _ in ()).throw(subprocess.TimeoutExpired("host", timeout)),
+    )
     desktop2.pending_update = (tmp_path / "update.exe", "0.3.1")
     monkeypatch.setattr(desktop_app.webview, "start", lambda *_a, **_kw: None)
     assert desktop2.run() == 1
@@ -927,7 +937,7 @@ def test_desktop_request_exit_falls_back_when_loaded_window_not_listening(tmp_pa
     desktop.exit_thread.join(timeout=5)
     assert exited.is_set()
 
-    # Not-yet-ready window preserves pending_exit without force-quitting.
+    # A window that is not ready cannot answer either: the quit happens instead of the request being dropped.
     desktop2 = desktop_app.Desktop("http://127.0.0.1:8763/", backend_port=8763, data_root=tmp_path)
     loading_window = desktop_app.WindowState()
     loading_window.ready = False
@@ -935,12 +945,15 @@ def test_desktop_request_exit_falls_back_when_loaded_window_not_listening(tmp_pa
     desktop2.windows = [loading_window]
     desktop2.exit_preview = lambda: {"workspaces": []}
     desktop2.open_interface = lambda: loading_window
+    exited2 = threading.Event()
+    desktop2.confirmed_exit = lambda: exited2.set()
 
     desktop2.request_exit()
-    assert desktop2.quitting is False
-    assert desktop2.pending_exit is not None
-    assert desktop2.exit_thread is None
-    assert desktop2.previewing is False
+    assert desktop2.quitting is True
+    assert desktop2.pending_exit is None
+    assert desktop2.exit_thread is not None
+    desktop2.exit_thread.join(timeout=5)
+    assert exited2.is_set()
 
     # When active window is not listening but another loaded window IS listening, deliver to the listening window.
     desktop3 = desktop_app.Desktop("http://127.0.0.1:8764/", backend_port=8764, data_root=tmp_path)

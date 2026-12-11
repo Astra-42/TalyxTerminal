@@ -1,12 +1,15 @@
 """Start the installed desktop with the bundled frontend served directly by the Host."""
 
 import argparse
+import contextlib
 import ctypes
 import os
 import socket
 import sys
 import traceback
 from pathlib import Path
+
+from host.desktop.exit import finish
 
 ROOT = Path(__file__).resolve().parent
 NODE = ROOT / ".venv/Lib/site-packages/nodejs_wheel/node.exe"
@@ -114,15 +117,25 @@ def run_launcher(argv):
         if code:
             _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"],
                                  quitting=_quitting(lifecycle))
-        raise
-    except Exception:
+    except BaseException:
+        # Anything else (a WebView2 failure after the window exists, an interrupt) is a failure too: it must not
+        # escape to interpreter finalisation, where Python.NET's shutdown crashes here.
         traceback.print_exc()
         _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"], quitting=_quitting(lifecycle))
-        sys.exit(1)
+        code = 1
     finally:
         if log_handle is not None:
-            log_handle.flush()
+            # Flushed here and kept open for the one line that says how the process ends; the log file is what this
+            # launcher owns, and leaving (below) flushes it before the process ends.
+            with contextlib.suppress(Exception):
+                log_handle.flush()
+    if not lifecycle["started"] and log_handle is not None:
+        with contextlib.suppress(Exception):
             log_handle.close()
+    # Every finally of this launcher and of the desktop entry has run by now, so this is the process boundary where
+    # ending it deliberately (rather than through CPython's CLR teardown) is decided, and only when the desktop
+    # actually built a window in this process.
+    finish(code)
 
 
 if __name__ == "__main__":

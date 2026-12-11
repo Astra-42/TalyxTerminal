@@ -3,6 +3,7 @@
 import argparse
 import os
 import sys
+import traceback
 from pathlib import Path
 
 
@@ -40,9 +41,21 @@ def main():
 
     enable_per_monitor_dpi()
     from host.desktop.__main__ import main as desktop_main
+    from host.desktop.exit import finish
 
     sys.argv = [sys.argv[0], "--start-in-tray", "--node", args.node]
-    desktop_main()
+    code = 0
+    try:
+        desktop_main()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    except BaseException:
+        # A WebView2 or startup failure raised after the window exists must not reach interpreter finalisation,
+        # where Python.NET's shutdown crashes on this platform.
+        traceback.print_exc()
+        code = 1
+    # The desktop entry's own finally (dev frontend, single-instance lock) has run by now; decide at this boundary.
+    finish(code)
 
 
 if __name__ == "__main__":

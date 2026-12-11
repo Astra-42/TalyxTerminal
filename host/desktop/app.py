@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -32,7 +33,6 @@ from host.updates import update_folder
 from . import install
 from .bridge import Bridge
 from .dpi import enable_per_monitor_dpi
-from .exit import leave
 from .frame import ICON, Frame
 from .instance import DesktopActivation
 
@@ -50,11 +50,59 @@ DEFAULT_LAYOUT_SCALE = 100
 # creating them fails (message filters and window creation can be denied by local policy) that thread ends at once.
 TRAY_START_SECONDS = 10.0
 TRAY_START_POLL_SECONDS = 0.02
+# How long each owned part may take to finish when the desktop is closing. A join that times out is not a finish:
+# it is recorded in the cleanup report and makes the quit a failure.
+EXIT_THREAD_SECONDS = 100.0
+TRAY_THREAD_SECONDS = 10.0
+HOST_STOP_SECONDS = 30.0
+HOST_JOIN_SECONDS = 10.0
+STDOUT_THREAD_SECONDS = 10.0
+CLEANUP_DONE_STATES = frozenset({"done", "not needed", "left running (attached)"})
 WEB_CACHE_STAMP_NAME = ".talyx-web-cache-stamp"
 _WEBVIEW_HTTP_CACHE_DIRS = (
     Path("EBWebView") / "Default" / "Cache",
     Path("EBWebView") / "Default" / "Code Cache",
 )
+
+
+@dataclass
+class CleanupReport:
+    """What the desktop's own cleanup actually finished when it closed.
+
+    A quit is only clean when every owned part finished: an exit thread still running, a Host that exited with a
+    non-zero code or had to be ended through its job, an output thread that never drained or a step that raised are
+    all recorded here, and the run then reports a failure instead of calling the exit done. A part that failed
+    once stays failed: a later attempt that happens to work cannot rewrite it as finished.
+    """
+
+    parts: dict[str, str] = field(default_factory=dict)
+    failed_steps: list[str] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def record(self, part: str, state: str) -> None:
+        with self.lock:
+            current = self.parts.get(part)
+            if current is not None and current not in CLEANUP_DONE_STATES:
+                # The first thing that went wrong is what the quit is judged on; a later attempt cannot hide it.
+                return
+            self.parts[part] = state
+
+    def unfinished(self) -> dict[str, str]:
+        with self.lock:
+            parts = dict(self.parts)
+        return {part: state for part, state in parts.items() if state not in CLEANUP_DONE_STATES}
+
+    @property
+    def ok(self) -> bool:
+        return not self.unfinished() and not self.failed_steps
+
+    def describe(self) -> str:
+        with self.lock:
+            parts = dict(self.parts)
+        text = ", ".join(f"{part}={state}" for part, state in parts.items()) or "nothing to clean"
+        if self.failed_steps:
+            text += f"; failed steps: {', '.join(self.failed_steps)}"
+        return text
 
 
 def frontend_build_stamp(dist_dir: Path) -> str | None:
@@ -372,6 +420,8 @@ class Desktop:
         self.zoom_factor = DEFAULT_LAYOUT_SCALE / 100.0
         self.backend = self.bridge = self.job = self.tray = self.stdout_thread = None
         self.tray_available = False
+        self.cleanup = CleanupReport()
+        self.interface_stopped = False
 
     def start_backend(self):
         if self.attach:
@@ -703,7 +753,9 @@ class Desktop:
             if self.quitting or self.previewing:
                 return
             ready_states = [s for s in self.windows.copy() if s.ready]
-            if ready_states and not any(s.listening for s in ready_states):
+            # No window can show what would stop (none loaded yet, or none is listening): quit straight away, as the
+            # tray's Quit already did in the listening case. Asking a window that cannot answer would drop the request.
+            if not any(s.listening for s in ready_states):
                 self.pending_exit = None
                 self.quitting = True
                 fallback_thread = threading.Thread(target=self.confirmed_exit, name="desktop-exit")
@@ -762,30 +814,103 @@ class Desktop:
     def confirmed_exit(self):
         """Quit: the Host this desktop started stops (closing its standard input asks it to, as Ctrl+C would); a Host
         it only attached to keeps running. Close windows and bridge first so open WebSockets do not stall shutdown."""
-        self.stop_interface()
+        try:
+            self.stop_interface()
+        except Exception:  # noqa: BLE001 - recorded, and the quit is a failure either way
+            log.warning("Stopping the desktop interface failed", exc_info=True)
+            self.cleanup.failed_steps.append("interface")
+            self.exit_code = 1
         if self.bridge is not None:
-            with contextlib.suppress(OSError, RuntimeError):
-                self.bridge.close()
+            self.cleanup.record("bridge", self._cleanup_call("bridge", self.bridge.close))
         try:
             if self.backend is not None:
                 if self.backend.stdin is not None:
                     with contextlib.suppress(OSError, ValueError):
                         self.backend.stdin.close()
-                code = self.backend.wait(timeout=90)
+                try:
+                    code = self.backend.wait(timeout=90)
+                except subprocess.TimeoutExpired:
+                    self.cleanup.record("host", "timeout")
+                    raise
                 if code != 0:
+                    # A Host that ended badly is not a part that finished: keep its real code in the report.
+                    self.cleanup.record("host", f"exited (code {code})")
                     log.warning("Backend exited with non-zero code %s during desktop quit", code)
                     raise RuntimeError(f"Backend exit code: {code}")
+                self.cleanup.record("host", "done")
+            else:
+                self.cleanup.record("host", "left running (attached)" if self.attach else "not needed")
         except Exception:
             self.exit_code = 1
             traceback.print_exc()
 
     def stop_interface(self):
+        """Destroy the windows and stop the tray; whatever could not be stopped is recorded for the quit's report."""
+        self.interface_stopped = True
         if self.tray is not None:
-            with contextlib.suppress(OSError, RuntimeError):
-                self.tray.stop()
+            self.cleanup.record("tray", self._cleanup_call("tray", self.tray.stop))
+        failures = []
         for state in self.windows.copy():
-            with contextlib.suppress(KeyError, OSError, RuntimeError):
+            try:
                 state.window.destroy()
+            except Exception as exc:  # noqa: BLE001 - one window failing must not stop the others
+                log.warning("Destroying a desktop window failed", exc_info=True)
+                failures.append(f"{type(exc).__name__}: {exc}")
+        if failures:
+            self.cleanup.failed_steps.extend(failures)
+            self.cleanup.record("windows", "failed")
+        else:
+            self.cleanup.record("windows", "done")
+
+    def _cleanup_call(self, part: str, action) -> str:
+        """Run one cleanup step, recording whether it finished or raised instead of hiding either outcome."""
+        try:
+            action()
+        except Exception:  # noqa: BLE001 - the report carries it, and the quit is then a failure
+            log.warning("Cleanup step %s failed", part, exc_info=True)
+            self.cleanup.failed_steps.append(part)
+            return "failed"
+        return "done"
+
+    def _stop_host(self) -> None:
+        """Ask the owned Host to stop, then end the tree this desktop owns if it would not, and say which happened."""
+        if self.attach:
+            self.cleanup.record("host", "left running (attached)")
+            return
+        if self.backend is None:
+            self.cleanup.record("host", "not needed")
+            return
+        if self.backend.poll() is None:
+            if self.backend.stdin is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    self.backend.stdin.close()
+            try:
+                self.backend.wait(timeout=HOST_STOP_SECONDS)
+            except subprocess.TimeoutExpired:
+                # Bounded reclamation of a resource this desktop owns, not a normal stop: recorded as such.
+                log.warning(
+                    "The Host did not stop within %ss during desktop quit; ending the process tree this desktop owns",
+                    HOST_STOP_SECONDS,
+                )
+                self.cleanup.record("host", "forced")
+                self.cleanup.failed_steps.append("host")
+        if self.job is not None:
+            self.cleanup.record("job", self._cleanup_call("job", self.job.close))
+        try:
+            self.backend.wait(timeout=HOST_JOIN_SECONDS)
+        except subprocess.TimeoutExpired:
+            log.warning("The Host process is still running after its job was closed")
+            self.cleanup.record("host", "still running")
+        else:
+            # What the Host actually ended with, not merely that wait() returned.
+            code = self.backend.returncode if getattr(self.backend, "returncode", None) is not None \
+                else self.backend.poll()
+            self.cleanup.record("host", "done" if code == 0 else f"exited (code {code})")
+            if code:
+                log.warning("The Host ended with code %s while the desktop was quitting", code)
+        if self.stdout_thread is not None:
+            self.stdout_thread.join(STDOUT_THREAD_SECONDS)
+            self.cleanup.record("stdout_thread", "done" if not self.stdout_thread.is_alive() else "unfinished")
 
     def run(self, workspace_id=None, started=None, *, on_ready=None):
         enable_per_monitor_dpi()
@@ -835,34 +960,45 @@ class Desktop:
                 started, gui="edgechromium", private_mode=False, storage_path=str(self.profile)
             )
         finally:
+            # Every owned part is joined with a bound and its real outcome recorded: a join that times out is not a
+            # finish, and the run turns that into a failure below instead of returning as if the quit were clean.
+            # Each step is guarded, so one failing cleanup cannot skip the rest (the Host and the mutex in particular).
+            if not self.interface_stopped:
+                # An entry that never reached a quit still owns its windows and tray: close them by the same protocol.
+                try:
+                    self.stop_interface()
+                except Exception:  # noqa: BLE001 - recorded; the remaining cleanup still runs
+                    log.warning("Stopping the desktop interface failed during exit", exc_info=True)
+                    self.cleanup.failed_steps.append("interface")
             if self.exit_thread is not None and self.exit_thread is not threading.current_thread():
-                self.exit_thread.join(timeout=100)
+                self.exit_thread.join(timeout=EXIT_THREAD_SECONDS)
+                self.cleanup.record("exit_thread", "done" if not self.exit_thread.is_alive() else "unfinished")
             if self.activation:
-                self.activation.close()
+                self.cleanup.record("activation", self._cleanup_call("activation", self.activation.close))
             if self.tray:
-                with contextlib.suppress(OSError, RuntimeError):
-                    self.tray.stop()
+                self.cleanup.record("tray", self._cleanup_call("tray", self.tray.stop))
             if tray_thread is not None and tray_thread is not threading.current_thread():
-                tray_thread.join(timeout=10)
+                tray_thread.join(timeout=TRAY_THREAD_SECONDS)
+                self.cleanup.record("tray_thread", "done" if not tray_thread.is_alive() else "unfinished")
             if self.bridge:
-                with contextlib.suppress(OSError, RuntimeError):
-                    self.bridge.close()
-            if self.backend is not None and self.backend.poll() is None:
-                if self.backend.stdin is not None:
-                    with contextlib.suppress(OSError, ValueError):
-                        self.backend.stdin.close()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    self.backend.wait(timeout=30)
-            if self.job:
-                self.job.close()
-            if self.backend is not None:
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    self.backend.wait(timeout=10)
-                if self.stdout_thread is not None:
-                    self.stdout_thread.join(10)
+                self.cleanup.record("bridge", self._cleanup_call("bridge", self.bridge.close))
+            try:
+                self._stop_host()
+            except Exception:  # noqa: BLE001 - the mutex is still released below
+                log.warning("Stopping the Host failed during exit", exc_info=True)
+                self.cleanup.failed_steps.append("host")
             if self.running_mutex:
                 ctypes.windll.kernel32.CloseHandle(self.running_mutex)
                 self.running_mutex = None
+            self.cleanup.record("mutex", "done" if not self.running_mutex else "failed")
+            # A part that did not finish (or a step that raised) makes this quit a failure, before anything else
+            # (the pending update in particular) is decided from the exit code.
+            if not self.cleanup.ok:
+                if self.exit_code == 0:
+                    self.exit_code = 1
+                log.error("Desktop exit left work unfinished: %s", self.cleanup.describe())
+            else:
+                log.info("Desktop exit finished its cleanup: %s", self.cleanup.describe())
         if self.quitting and self.pending_update is not None:
             if self.backend is None or self.backend.poll() is not None:
                 if self.exit_code != 0:
@@ -878,10 +1014,8 @@ class Desktop:
                     "Skipping pending update %s because backend process is still running",
                     self.pending_update[1],
                 )
-        # Everything this process owned has finished its cleanup by now: windows with their WebView2 controls, the
-        # tray, the bridge, the Host and its job, the single-instance mutex, and the log lines they all wrote. The
-        # only work left is interpreter finalisation, whose Python.NET shutdown crashes inside the CLR on this
-        # platform (see host/desktop/exit.py), so the process ends here with the code the cleanup produced. This is
-        # the only place it happens: startup failures, a second instance handing over and every other path keep the
-        # ordinary SystemExit, their real exit code and their diagnostics.
-        leave(self.exit_code)
+        # This method only reports what happened: it never ends the process, so every caller's own finally (the
+        # entry's dev frontend and single-instance lock, the launcher's log) still runs. Whether the process is ended
+        # deliberately instead of by interpreter finalisation is decided at that outer boundary, in
+        # host/desktop/exit.py::finish, once nothing here is left to clean up.
+        return self.exit_code
