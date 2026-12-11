@@ -25,6 +25,16 @@
   <a href="docs/i18n/README.ru.md">Русский</a>
 </p>
 
+## Never commit sensitive information
+
+**Do not commit, push, attach or paste any sensitive information into this repository, its issues, pull requests or
+build artifacts.** That includes API keys, access tokens, account passwords, broker and exchange credentials, private
+keys, cookies and session tokens, and any configuration, log, screenshot or data file that contains them. Review what
+you staged and the actual diff before committing, never stage a whole tree to "see what changed", and use invalid
+placeholders in example configuration. `.gitignore` is not a substitute for looking at the content. If something
+looks like a secret, stop and report it: the credential has to be revoked or rotated, because deleting the file in a
+later commit does not undo the exposure.
+
 **A financial terminal that runs on your own computer, and is open all the way down.**
 
 Charts, research, and an AI that keeps watch for you, all in one workspace. Your data stays on your machine, your keys stay in your hands. Free and open source.

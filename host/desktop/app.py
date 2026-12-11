@@ -45,6 +45,10 @@ LIGHT_BACKGROUND = "#f3f1ed"
 MIN_LAYOUT_SCALE = 80
 MAX_LAYOUT_SCALE = 150
 DEFAULT_LAYOUT_SCALE = 100
+# pystray builds its tray windows on the thread that runs the icon and only then marks the icon visible; when
+# creating them fails (message filters and window creation can be denied by local policy) that thread ends at once.
+TRAY_START_SECONDS = 10.0
+TRAY_START_POLL_SECONDS = 0.02
 WEB_CACHE_STAMP_NAME = ".talyx-web-cache-stamp"
 _WEBVIEW_HTTP_CACHE_DIRS = (
     Path("EBWebView") / "Default" / "Cache",
@@ -220,7 +224,7 @@ class WindowAPI:
     def close_window(self):
         """The window's own close: the same as the system's, the window goes to the tray."""
         self._trusted()
-        self._desktop.hide(self._state)
+        self._desktop.close_window(self._state)
 
     def window_maximized(self):
         self._trusted()
@@ -366,6 +370,7 @@ class Desktop:
         self.theme_polarity = "dark"
         self.zoom_factor = DEFAULT_LAYOUT_SCALE / 100.0
         self.backend = self.bridge = self.job = self.tray = self.stdout_thread = None
+        self.tray_available = False
 
     def start_backend(self):
         if self.attach:
@@ -411,6 +416,11 @@ class Desktop:
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
+            # The Host must never inherit this process's stderr: TALYX's release launcher runs under pythonw.exe,
+            # where stderr is an invalid handle, so the Host's logging would buffer into a stream whose flush at
+            # interpreter exit fails and CPython would report that as exit code 120 for an otherwise clean quit.
+            # Its diagnostics belong in the desktop log with its output, which the reader thread below copies out.
+            stderr=subprocess.STDOUT,
             text=True,
             encoding="utf8",
             creationflags=creationflags,
@@ -569,9 +579,10 @@ class Desktop:
                 state.js(ADAPTER)
 
         def closing():
-            if not self.quitting:
-                self.hide(state)
-                return False
+            if self.quitting:
+                return None
+            self.close_window(state)
+            return False
 
         def on_maximized():
             self.page_shown(state, True)
@@ -627,6 +638,41 @@ class Desktop:
             state.window.hide()
         finally:
             self.hiding = False
+
+    def close_window(self, state):
+        """The window's own close: to the tray while it is there, otherwise quit TALYX.
+
+        Without a tray nothing could bring a hidden window back, so closing the window has to end the process
+        (and release this data root's single-instance lock) instead of leaving it running unseen.
+        """
+        if self.quitting:
+            return
+        if self.tray_available:
+            self.hide(state)
+            return
+        with self.lock:
+            if self.exit_thread is not None:
+                return
+            self.quitting = True
+            thread = threading.Thread(target=self.confirmed_exit, name="desktop-exit")
+            self.exit_thread = thread
+        thread.start()
+
+    def tray_started(self, thread) -> bool:
+        """Whether pystray's tray came up, so the close behaviour and the log can follow the actual interface.
+
+        pystray creates its hidden windows on the thread that runs the icon and marks the icon visible through
+        its setup thread only once they exist. A denial there (``ChangeWindowMessageFilterEx`` can be refused by
+        local policy) ends this thread at once, which is what a failed tray looks like from here.
+        """
+        deadline = time.monotonic() + TRAY_START_SECONDS
+        while time.monotonic() < deadline:
+            if getattr(self.tray, "visible", False):
+                return True
+            if not thread.is_alive():
+                return False
+            time.sleep(TRAY_START_POLL_SECONDS)
+        return bool(getattr(self.tray, "visible", False))
 
     def bring_to_front(self, state):
         """Shows a window in front; a minimized one comes back as it was (a maximized one stays maximized)."""
@@ -773,8 +819,15 @@ class Desktop:
                     pystray.MenuItem(i18n.t("Quit"), self.request_exit),
                 ),
             )
-            tray_thread = threading.Thread(target=self.tray.run, name="TALYX-tray")
+            # Daemon: pystray starts its own setup thread from inside this one and that thread inherits the flag.
+            # A tray that never comes up must not keep the process alive after the windows are gone.
+            tray_thread = threading.Thread(target=self.tray.run, name="TALYX-tray", daemon=True)
             tray_thread.start()
+            self.tray_available = self.tray_started(tray_thread)
+            if not self.tray_available:
+                log.warning(
+                    "The TALYX tray did not start; TALYX runs with its window and closing the window quits"
+                )
             self.started = True
             if on_ready is not None:
                 on_ready(self)

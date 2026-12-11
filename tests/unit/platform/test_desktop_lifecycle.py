@@ -133,12 +133,14 @@ def test_launcher_distinguishes_startup_failure_from_normal_and_quit_exits(monke
     from installer import launch
 
     boxes: list[tuple[str, str]] = []
+    left: list[int] = []
     monkeypatch.setattr(
         launch.ctypes.windll.user32,
         "MessageBoxW",
         lambda _hwnd, text, caption, _flags: boxes.append((caption, text)),
     )
     monkeypatch.setattr(launch.sys, "executable", r"C:\TALYX\.venv\Scripts\pythonw.exe")
+    monkeypatch.setattr(launch, "leave", left.append)
 
     boxes.clear()
     monkeypatch.setattr(
@@ -146,38 +148,37 @@ def test_launcher_distinguishes_startup_failure_from_normal_and_quit_exits(monke
         "main",
         lambda _data, *, on_ready=None: (on_ready(SimpleNamespace(quitting=True)), (_ for _ in ()).throw(SystemExit(0))),
     )
-    with pytest.raises(SystemExit) as exc0:
-        launch.run_launcher(["--data-root", str(tmp_path / "d0")])
-    assert exc0.value.code == 0
+    launch.run_launcher(["--data-root", str(tmp_path / "d0")])
+    assert left == [0]
     assert boxes == []
 
+    left.clear()
     boxes.clear()
     monkeypatch.setattr(launch, "main", lambda _data, *, on_ready=None: (_ for _ in ()).throw(SystemExit(1)))
-    with pytest.raises(SystemExit) as exc1:
-        launch.run_launcher(["--data-root", str(tmp_path / "d1")])
-    assert exc1.value.code == 1
+    launch.run_launcher(["--data-root", str(tmp_path / "d1")])
+    assert left == [1]
     assert len(boxes) == 1 and "TALYX could not start" in boxes[0][1]
 
+    left.clear()
     boxes.clear()
     monkeypatch.setattr(
         launch,
         "main",
         lambda _data, *, on_ready=None: (on_ready(SimpleNamespace(quitting=True)), (_ for _ in ()).throw(SystemExit(1))),
     )
-    with pytest.raises(SystemExit) as exc2:
-        launch.run_launcher(["--data-root", str(tmp_path / "d2")])
-    assert exc2.value.code == 1
+    launch.run_launcher(["--data-root", str(tmp_path / "d2")])
+    assert left == [1]
     assert boxes == []
 
+    left.clear()
     boxes.clear()
     monkeypatch.setattr(
         launch,
         "main",
         lambda _data, *, on_ready=None: (on_ready(SimpleNamespace(quitting=False)), (_ for _ in ()).throw(RuntimeError("boom"))),
     )
-    with pytest.raises(SystemExit) as exc3:
-        launch.run_launcher(["--data-root", str(tmp_path / "d3")])
-    assert exc3.value.code == 1
+    launch.run_launcher(["--data-root", str(tmp_path / "d3")])
+    assert left == [1]
     assert len(boxes) == 1 and "TALYX exited unexpectedly" in boxes[0][1]
 
 

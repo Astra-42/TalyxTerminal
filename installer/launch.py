@@ -8,6 +8,8 @@ import sys
 import traceback
 from pathlib import Path
 
+from host.desktop.exit import leave
+
 ROOT = Path(__file__).resolve().parent
 NODE = ROOT / ".venv/Lib/site-packages/nodejs_wheel/node.exe"
 DEFAULT_BACKEND_PORT = 8751
@@ -58,6 +60,11 @@ def _notify_exit_failure(log: Path, *, is_pythonw: bool, started: bool, quitting
         ctypes.windll.user32.MessageBoxW(None, f"TALYX exited unexpectedly. See {log}", "TALYX", 16)
 
 
+def _quitting(lifecycle) -> bool:
+    desktop_instance = lifecycle["desktop"]
+    return bool(desktop_instance is not None and desktop_instance.quitting)
+
+
 def main(data, *, on_ready=None):
     os.chdir(ROOT)
     os.environ.update(
@@ -100,27 +107,24 @@ def run_launcher(argv):
         lifecycle["started"] = True
         lifecycle["desktop"] = desktop_instance
 
+    code = 0
     try:
         sys.argv[1:] = desktop_args
         main(data, on_ready=on_ready)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
         if code:
-            desktop_instance = lifecycle["desktop"]
-            quitting = bool(desktop_instance is not None and desktop_instance.quitting)
-            _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"], quitting=quitting)
-        raise
+            _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"],
+                                 quitting=_quitting(lifecycle))
     except Exception:
         traceback.print_exc()
-        if log_handle is not None:
-            log_handle.flush()
-        desktop_instance = lifecycle["desktop"]
-        quitting = bool(desktop_instance is not None and desktop_instance.quitting)
-        _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"], quitting=quitting)
-        sys.exit(1)
+        _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"], quitting=_quitting(lifecycle))
+        code = 1
     finally:
         if log_handle is not None:
+            log_handle.flush()
             log_handle.close()
+    leave(code)
 
 
 if __name__ == "__main__":
