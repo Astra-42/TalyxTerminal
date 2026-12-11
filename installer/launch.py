@@ -8,8 +8,6 @@ import sys
 import traceback
 from pathlib import Path
 
-from host.desktop.exit import leave
-
 ROOT = Path(__file__).resolve().parent
 NODE = ROOT / ".venv/Lib/site-packages/nodejs_wheel/node.exe"
 DEFAULT_BACKEND_PORT = 8751
@@ -116,15 +114,15 @@ def run_launcher(argv):
         if code:
             _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"],
                                  quitting=_quitting(lifecycle))
+        raise
     except Exception:
         traceback.print_exc()
         _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"], quitting=_quitting(lifecycle))
-        code = 1
+        sys.exit(1)
     finally:
         if log_handle is not None:
             log_handle.flush()
             log_handle.close()
-    leave(code)
 
 
 if __name__ == "__main__":

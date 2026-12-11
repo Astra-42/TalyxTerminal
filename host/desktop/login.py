@@ -40,14 +40,9 @@ def main():
 
     enable_per_monitor_dpi()
     from host.desktop.__main__ import main as desktop_main
-    from host.desktop.exit import leave
 
     sys.argv = [sys.argv[0], "--start-in-tray", "--node", args.node]
-    try:
-        desktop_main()
-    except SystemExit as exc:
-        leave(exc.code if isinstance(exc.code, int) else (1 if exc.code else 0))
-    leave(0)
+    desktop_main()
 
 
 if __name__ == "__main__":

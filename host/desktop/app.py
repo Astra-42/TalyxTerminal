@@ -32,6 +32,7 @@ from host.updates import update_folder
 from . import install
 from .bridge import Bridge
 from .dpi import enable_per_monitor_dpi
+from .exit import leave
 from .frame import ICON, Frame
 from .instance import DesktopActivation
 
@@ -522,7 +523,8 @@ class Desktop:
             height=800,
             min_size=MIN_SIZE,
             background_color=self.background_color,
-            hidden=self.start_in_tray and not self.windows,
+            # A tray-less desktop has nothing to hide to: with no tray icon the window is the only way back in.
+            hidden=self.start_in_tray and self.tray_available and not self.windows,
         )
         self.windows.append(state)
 
@@ -640,23 +642,17 @@ class Desktop:
             self.hiding = False
 
     def close_window(self, state):
-        """The window's own close: to the tray while it is there, otherwise quit TALYX.
+        """The window's own close: to the tray while it is there, otherwise ask to quit like a Quit does.
 
-        Without a tray nothing could bring a hidden window back, so closing the window has to end the process
-        (and release this data root's single-instance lock) instead of leaving it running unseen.
+        Without a tray nothing could bring a hidden window back, so closing has to end the process. It asks for
+        the same exit the tray's Quit asks for, so the page can list what would stop, save what it must and let
+        the user cancel: the window is only destroyed once that exit is confirmed.
         """
-        if self.quitting:
-            return
         if self.tray_available:
-            self.hide(state)
+            if not self.quitting:
+                self.hide(state)
             return
-        with self.lock:
-            if self.exit_thread is not None:
-                return
-            self.quitting = True
-            thread = threading.Thread(target=self.confirmed_exit, name="desktop-exit")
-            self.exit_thread = thread
-        thread.start()
+        self.request_exit()
 
     def tray_started(self, thread) -> bool:
         """Whether pystray's tray came up, so the close behaviour and the log can follow the actual interface.
@@ -807,9 +803,8 @@ class Desktop:
             self.activation = DesktopActivation(self.data_root, self.open_interface)
             self.start_backend()
             self.read_language()
-            self.open_window(workspace_id)
-            if self.pending_activate:
-                self.open_interface()
+            # The tray comes up before the window: the window's first state (hidden for --start-in-tray or shown)
+            # depends on whether there is a tray to hide to, so that has to be known first.
             self.tray = pystray.Icon(
                 "TALYX",
                 Image.open(ICON),
@@ -826,8 +821,11 @@ class Desktop:
             self.tray_available = self.tray_started(tray_thread)
             if not self.tray_available:
                 log.warning(
-                    "The TALYX tray did not start; TALYX runs with its window and closing the window quits"
+                    "The TALYX tray did not start; TALYX keeps a visible window that asks to quit when closed"
                 )
+            self.open_window(workspace_id)
+            if self.pending_activate:
+                self.open_interface()
             self.started = True
             if on_ready is not None:
                 on_ready(self)
@@ -880,4 +878,10 @@ class Desktop:
                     "Skipping pending update %s because backend process is still running",
                     self.pending_update[1],
                 )
-        return self.exit_code
+        # Everything this process owned has finished its cleanup by now: windows with their WebView2 controls, the
+        # tray, the bridge, the Host and its job, the single-instance mutex, and the log lines they all wrote. The
+        # only work left is interpreter finalisation, whose Python.NET shutdown crashes inside the CLR on this
+        # platform (see host/desktop/exit.py), so the process ends here with the code the cleanup produced. This is
+        # the only place it happens: startup failures, a second instance handing over and every other path keep the
+        # ordinary SystemExit, their real exit code and their diagnostics.
+        leave(self.exit_code)
